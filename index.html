@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, height=device-height, initial-scale=1" />
+
+  <title>3D Polyhedra — Smooth Panel-Safe Camera</title>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;800&display=swap" rel="stylesheet">
+  <style>
+    :root{
+      --bg1:#030617; --bg2:#0b022a; --accent:#7c3aed; --neon:#9f6bff; --panel-bg: rgba(10,8,25,0.75);
+    }
+    *{box-sizing:border-box;margin:0;padding:0}
+    html,body{height:100%;background:radial-gradient(circle at 50% 20%,var(--bg1),var(--bg2) 80%);font-family:Inter,sans-serif;color:white;overflow-x:hidden;}
+
+    /* layout */
+    #scene-section{height:100vh;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden;}
+    #scene-container{position:absolute;inset:0}
+
+    /* ui */
+    .ui {
+        position: fixed;
+        bottom: 18px;       /* вместо top:18px */
+        left: 50%;
+        transform: translateX(-50%);
+        width: min(480px, 96%);
+        z-index: 40;
+    }
+
+    @media(max-width:520px){
+        .ui{ top:10px; } /* <- удалить или заменить на bottom */
+    }
+
+
+    .menu { background:var(--panel-bg); border-radius:14px; overflow:hidden; box-shadow:0 12px 40px rgba(8,6,30,0.65); border:1px solid rgba(124,58,237,0.08); backdrop-filter: blur(10px); }
+    .menu-header { display:flex;gap:12px;align-items:center;justify-content:center; padding:14px 16px; cursor:pointer; position:relative; }
+    .menu-title { font-weight:700; font-size:16px; background:linear-gradient(90deg,#a855f7,#38bdf8); -webkit-background-clip:text; -webkit-text-fill-color:transparent; }
+    .menu-toggle { position:absolute; right:12px; top:50%; transform:translateY(-50%); width:38px; height:38px; border-radius:8px; display:flex;align-items:center;justify-content:center; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.04); transition:transform .25s ease; }
+    .panel {
+        transform-origin: bottom center; /* чтобы анимации корректно работали снизу */
+        will-change: transform, opacity;
+        max-height: 60vh;
+        overflow: auto;
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+    }
+
+    .shape-btn { background:rgba(255,255,255,0.04); border:none; color:#fff; padding:10px 12px; border-radius:10px; font-size:15px; cursor:pointer; width:100%; text-align:center; transition:background .18s, box-shadow .18s, transform .12s; }
+    .shape-btn:hover{ background:rgba(124,58,237,0.36); box-shadow:0 0 12px rgba(124,58,237,0.45); transform:translateY(-2px); }
+    .panel.busy { pointer-events: none; opacity:0.95; }
+
+    /* footer */
+    section.info { padding:40px 20px 90px; text-align:center; color:#cfc9ff88; font-size:14px; }
+
+    /* custom scrollbar (visible and fat) */
+    ::-webkit-scrollbar { width: 14px; height: 14px; }
+    ::-webkit-scrollbar-track { background: rgba(255,255,255,0.03); border-radius: 10px; }
+    ::-webkit-scrollbar-thumb { background: linear-gradient(180deg,#7c3aed,#38bdf8); border-radius: 10px; border: 3px solid rgba(10,8,25,0.65); box-shadow: 0 0 8px rgba(124,58,237,0.45); }
+    ::-webkit-scrollbar-thumb:hover { background: linear-gradient(180deg,#9f6bff,#60a5fa); }
+    * { scrollbar-width: auto; scrollbar-color: #7c3aed rgba(255,255,255,0.04); }
+
+    /* small screens tweak */
+    @media(max-width:520px){
+      .ui{ width:94%; top:10px; }
+      .panel{ max-height: 55vh; }
+    }
+  </style>
+</head>
+<body>
+  <div class="ui" id="uiRoot" aria-hidden="false">
+    <div class="menu" role="navigation" aria-label="Меню фигур">
+      <div class="menu-header" id="menuHeader" role="button" aria-expanded="true" aria-controls="menuPanel">
+        <div class="menu-title">3D Фигуры для нашей любимой учительницы по алгебре</div>
+      </div>
+      <div class="panel" id="menuPanel" style="opacity:1; transform:translateY(0) scaleY(1);">
+        <button class="shape-btn" data-shape="all">Все фигуры</button>
+        <button class="shape-btn" data-shape="tetra">Тетраэдр</button>
+        <button class="shape-btn" data-shape="cube">Куб</button>
+        <button class="shape-btn" data-shape="octa">Октаэдр</button>
+        <button class="shape-btn" data-shape="dode">Додекаэдр</button>
+        <button class="shape-btn" data-shape="icosa">Икосаэдр</button>
+      </div>
+    </div>
+  </div>
+
+  <section id="scene-section">
+    <div id="scene-container"></div>
+  </section>
+
+  <section class="info">
+    <h2 style="margin-bottom:8px;color:#f3e8ff">Плавная камера — меню не перекрывает фигуры</h2>
+    <p>Открывай/закрывай панель — камера автоматически сдвинет вид так, чтобы фигуры оставались в поле зрения.</p>
+  </section>
+
+  <script src="https://unpkg.com/three@0.159.0/build/three.min.js"></script>
+  <script src="https://unpkg.com/gsap@3.12.2/dist/gsap.min.js"></script>
+
+  <script>
+  (function(){
+    // DOM
+    const menuHeader = document.getElementById('menuHeader');
+    const menuToggle  = document.getElementById('menuToggle');
+    const menuPanel   = document.getElementById('menuPanel');
+    const shapeBtns   = Array.from(document.querySelectorAll('.shape-btn'));
+    const uiRoot      = document.getElementById('uiRoot');
+
+    // state
+    let menuOpen = true;
+    let isAnimating = false;
+
+    function fixPanelBottom() {
+        const ui = document.getElementById('uiRoot');
+        ui.style.position = 'fixed';
+        ui.style.left = '50%';
+        ui.style.transform = 'translateX(-50%)';
+        ui.style.bottom = '18px';
+        ui.style.top = 'auto'; // обязательно сбрасываем top
+    }
+
+    window.addEventListener('load', fixPanelBottom);
+    window.addEventListener('resize', fixPanelBottom);
+
+
+    function updatePanelBottom() {
+        const ui = document.querySelector('.ui');
+        ui.style.bottom = (window.innerHeight * 0.02) + 'px'; // 2% от высоты
+    }
+
+    window.addEventListener('resize', updatePanelBottom);
+    updatePanelBottom();
+
+
+    function setBusy(flag){
+      isAnimating = flag;
+      if(flag) menuPanel.classList.add('busy'); else menuPanel.classList.remove('busy');
+      shapeBtns.forEach(b=> b.style.pointerEvents = flag ? 'none' : 'auto');
+    }
+
+    function openMenu(animated=true){
+      menuOpen = true;
+      menuToggle.innerText = '▲';
+      setBusy(true);
+      if(!animated){ menuPanel.style.opacity = '1'; menuPanel.style.transform='translateY(0) scaleY(1)'; setBusy(false); return; }
+      gsap.killTweensOf(menuPanel);
+      gsap.to(menuPanel, {opacity:1, y:0, scaleY:1, duration:0.45, ease:'power3.out', onComplete:()=>setBusy(false)});
+    }
+    function closeMenu(animated=true){
+      menuOpen = false;
+      menuToggle.innerText = '▼';
+      setBusy(true);
+      if(!animated){ menuPanel.style.opacity = '0'; menuPanel.style.transform='translateY(-12px) scaleY(0.98)'; setBusy(false); return; }
+      gsap.killTweensOf(menuPanel);
+      gsap.to(menuPanel, {opacity:0, y:-12, scaleY:0.98, duration:0.35, ease:'power3.in', onComplete:()=>setBusy(false)});
+    }
+
+    menuHeader.addEventListener('click', ()=>{
+      if(isAnimating) return;
+      if(menuOpen) closeMenu(); else openMenu();
+      // after toggling menu, restore camera to appropriate offset
+      adjustCameraForMenu(currentTargetMesh);
+    });
+
+    // --- Three.js scene ---
+    const container = document.getElementById('scene-container');
+    const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true});
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(container.clientWidth, container.clientHeight);
+    container.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x0a0125, 0.04);
+
+    const camera = new THREE.PerspectiveCamera(45, container.clientWidth / container.clientHeight, 0.1, 200);
+    // base camera position (we will animate relative to this)
+    const baseCameraPos = new THREE.Vector3(0.0, 1.4, 9.0);
+    camera.position.copy(baseCameraPos);
+    camera.lookAt(0, 0, 0);
+
+    // lights
+    const hemi = new THREE.HemisphereLight(0x9f6bff, 0x080820, 0.6);
+    const dir = new THREE.DirectionalLight(0x8b5cf6, 0.9); dir.position.set(3,5,7);
+    const point = new THREE.PointLight(0x38bdf8, 1.2, 50); point.position.set(-4,-2,-5);
+    scene.add(hemi, dir, point);
+
+    // group and materials
+    const group = new THREE.Group(); group.position.y = -0.25; scene.add(group);
+
+    const glowMat = new THREE.MeshPhysicalMaterial({
+      color: 0xffffff, metalness: 0.7, roughness: 0.14, transmission: 0.2,
+      emissive: new THREE.Color(0x7c3aed).multiplyScalar(0.28), clearcoat: 0.9, clearcoatRoughness: 0.05
+    });
+
+    const shapes = [
+      { name:'tetra', geo: new THREE.TetrahedronGeometry(1.1,0) },
+      { name:'cube',  geo: new THREE.BoxGeometry(1.6,1.6,1.6) },
+      { name:'octa',  geo: new THREE.OctahedronGeometry(1.3,0) },
+      { name:'dode',  geo: new THREE.DodecahedronGeometry(1.2,0) },
+      { name:'icosa', geo: new THREE.IcosahedronGeometry(1.3,0) }
+    ];
+
+    shapes.forEach((s,i)=>{
+      const mesh = new THREE.Mesh(s.geo, glowMat);
+      mesh.position.x = (i - 2) * 2.6;
+      mesh.name = s.name;
+      group.add(mesh);
+
+      // soft neon outline
+      const outline = new THREE.Mesh(s.geo, new THREE.MeshBasicMaterial({
+        color: 0x9f6bff, side: THREE.BackSide, transparent: true, opacity: 0.23
+      }));
+      outline.scale.multiplyScalar(1.08);
+      mesh.add(outline);
+
+      // subtle animation
+      gsap.to(mesh.rotation, { y: Math.PI * 2, duration: 18 + i*3, repeat: -1, ease:'none' });
+      gsap.to(mesh.position, { y: '+=0.38', yoyo:true, repeat:-1, duration: 2.3 + i*0.25, ease:'sine.inOut', delay: i*0.06 });
+    });
+
+    // camera control helpers
+    let currentTargetMesh = null; // which mesh we are focusing on (null -> all)
+    const minOffsetRatio = 0.08; // minimum fraction of screen to push down
+    const maxOffsetRatio = 0.40; // maximum fraction to push down
+
+    function getMenuHeightPx(){
+      // measure visible panel height (if closed, height is ~0)
+      const rect = uiRoot.getBoundingClientRect();
+      // use bottom of uiRoot as top-block reference
+      // but menuPanel may be shorter; use panel's bottom
+      const panelRect = menuPanel.getBoundingClientRect();
+      // distance from top of viewport to bottom of panel
+      const bottom = panelRect.bottom;
+      const height = Math.max(0, panelRect.height * (menuOpen ? 1 : 0));
+      return height;
+    }
+
+    function fitCameraToObject(targetMesh){
+      // center & bounding
+      const box = new THREE.Box3();
+      if(targetMesh) box.setFromObject(targetMesh);
+      else box.setFromObject(group);
+      const size = box.getSize(new THREE.Vector3());
+      const center = box.getCenter(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z, 0.0001);
+
+      // compute distance to fit
+      const fov = camera.fov * (Math.PI / 180);
+      let cameraZ = Math.abs(maxDim / (2 * Math.tan(fov / 2)));
+      cameraZ *= 2.5; // margin
+      // new base camera pos relative to center (we keep x offset 0)
+      const desiredCam = new THREE.Vector3(center.x, center.y + 0.8, cameraZ + center.z);
+
+      // animate camera to desired position first
+      gsap.to(camera.position, { x: desiredCam.x, y: desiredCam.y, z: desiredCam.z, duration: 0.85, ease:'power2.out' });
+
+      // compute how much to push view down to account for menu
+      // use simple proportional method based on menu pixel height vs window height
+      const menuH = getMenuHeightPx(); // px
+      const winH = window.innerHeight || 1;
+      const menuRatio = Math.min(maxOffsetRatio, Math.max(minOffsetRatio, (menuH / winH) * 1.05));
+
+      // convert ratio to world-space offset at target depth:
+      // approximate view height at distance d: viewHeight = 2 * d * tan(fov/2)
+      const d = desiredCam.distanceTo(center);
+      const viewHeight = 2 * d * Math.tan(fov / 2);
+      const worldOffsetY = viewHeight * menuRatio;
+
+      // new lookAt target shifted down in world space
+      const newLookAt = new THREE.Vector3(center.x, center.y - worldOffsetY * 0.5, center.z);
+
+      // animate camera to look at newLookAt smoothly (we tween a dummy and call lookAt)
+      const look = { x: camera.userData._lookX || 0, y: camera.userData._lookY || 0, z: camera.userData._lookZ || 0 };
+      // initialize look to current camera target (approximate by projecting current look)
+      // store in camera.userData for next tween
+      camera.userData._lookX = newLookAt.x;
+      camera.userData._lookY = newLookAt.y;
+      camera.userData._lookZ = newLookAt.z;
+      // do a short delayed call to ensure camera pos tween finished a bit before lookAt (gives smoother feel)
+      setTimeout(()=> gsap.to(look, {
+        x: newLookAt.x, y: newLookAt.y, z: newLookAt.z,
+        duration: 0.9, ease:'power2.out', onUpdate(){
+          camera.lookAt(look.x, look.y, look.z);
+        }
+      }), 40);
+
+      // store current target
+      currentTargetMesh = targetMesh || null;
+    }
+
+    // wrapper to use when menu toggles: recalc with current target
+    function adjustCameraForMenu(targetMesh){
+      // if no explicit target, just fit to group
+      fitCameraToObject(targetMesh || currentTargetMesh);
+    }
+
+    // initial fit
+    fitCameraToObject(null);
+
+    // render loop
+    function animate(){ renderer.render(scene, camera); requestAnimationFrame(animate); }
+    animate();
+
+    // resize
+    let resizeTO;
+    window.addEventListener('resize', ()=> {
+      clearTimeout(resizeTO);
+      resizeTO = setTimeout(()=>{
+        const w = container.clientWidth, h = container.clientHeight;
+        renderer.setSize(w,h);
+        camera.aspect = w/h;
+        camera.updateProjectionMatrix();
+        // refit to keep consistent when viewport changes
+        fitCameraToObject(currentTargetMesh);
+      }, 120);
+    });
+
+    // selection buttons
+    shapeBtns.forEach(btn=>{
+      btn.addEventListener('click', ()=>{
+        if(isAnimating) return;
+        const key = btn.dataset.shape;
+        if(key === 'all'){
+          group.children.forEach(c=> c.visible = true);
+          fitCameraToObject(null);
+        } else {
+          group.children.forEach(c=> c.visible = (c.name === key));
+          const target = group.children.find(c=> c.name === key);
+          if(target) fitCameraToObject(target);
+        }
+      });
+    });
+
+    // safety: when user scrolls page (if any), keep camera adjusted
+    let scrollTO;
+    window.addEventListener('scroll', ()=> {
+      clearTimeout(scrollTO);
+      scrollTO = setTimeout(()=> adjustCameraForMenu(currentTargetMesh), 100);
+    });
+
+    // expose close/open for external control if needed
+    window.__sceneControls = { openMenu, closeMenu, fitCameraToObject };
+
+  })();
+  </script>
+</body>
+</html>
